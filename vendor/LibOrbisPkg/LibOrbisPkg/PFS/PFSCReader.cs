@@ -197,6 +197,17 @@ namespace LibOrbisPkg.PFS
       finally { if (scratch != null) ArrayPool<byte>.Shared.Return(scratch); }
     }
 
+    /// <summary>
+    /// Maps an offset in the decompressed image to the offset of its stored sector in the
+    /// PFSC container. Used to order extraction by physical package layout.
+    /// </summary>
+    public long MapToContainerOffset(long src)
+    {
+      if (src < 0) src = 0;
+      long index = Math.Min(src / hdr.BlockSz, sectorMap.Length - 2);
+      return sectorMap[index];
+    }
+
     private bool IsUncompressed(int index) => sectorMap[index + 1] - sectorMap[index] == hdr.BlockSz;
 
     public void Dispose()

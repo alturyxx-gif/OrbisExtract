@@ -76,6 +76,14 @@ namespace LibOrbisPkg.PFS
           return new ChunkedMemoryReader(reader, blockSize, blocks);
         return new MemoryAccessor(reader, offset);
       }
+      /// <summary>Maps a byte position inside this file to its offset in the containing image.</summary>
+      public long MapToImageOffset(long position = 0)
+      {
+        if (blocks == null) return offset + position;
+        long block = Math.Min(Math.Max(0, position) / blockSize, blocks.Length - 1);
+        return (long)blocks[block] * blockSize + position % blockSize;
+      }
+
       public void Save(string path, bool decompress = false)
       {
         var buf = new byte[blockSize];

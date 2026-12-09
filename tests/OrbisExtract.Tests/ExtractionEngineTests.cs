@@ -56,7 +56,7 @@ public sealed class ExtractionEngineTests
         });
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => new OpenOrbisPkgExtractor().ExtractAsync(
-            new ExtractionRequest(package, workspace.Root), progress, cancellation.Token));
+            new ExtractionRequest(package, workspace.Root) { Order = ExtractionOrder.Alphabetical, ProgressInterval = TimeSpan.Zero }, progress, cancellation.Token));
         Assert.True(File.Exists(Path.Combine(workspace.Root, "data", "empty.bin")));
         Assert.False(File.Exists(Path.Combine(workspace.Root, "data", "payload.bin")));
         Assert.Empty(Directory.GetFiles(workspace.Root, "*.tmp", SearchOption.AllDirectories));
@@ -206,7 +206,9 @@ public sealed class ExtractionEngineTests
         var parallel = Path.Combine(workspace.Root, "parallel");
         var extractor = new OpenOrbisPkgExtractor();
         var expected = await extractor.ExtractAsync(new ExtractionRequest(generated, sequential, MaxFileWorkers: 4));
-        Assert.Contains("file-workers=1;", expected.PerformanceSummary);
+        // A serialized (locked) source still allows CPU overlap between workers.
+        Assert.Contains("file-workers=4;", expected.PerformanceSummary);
+        Assert.Contains("parallel-source-io=False", expected.PerformanceSummary);
         await using var file = File.OpenRead(packagePath);
         long bytes = 0, files = 0;
         var progress = new CallbackProgress(value =>
@@ -220,6 +222,7 @@ public sealed class ExtractionEngineTests
 
         var actual = await extractor.ExtractAsync(new ExtractionRequest(file, parallel, MaxFileWorkers: 4), progress);
         Assert.Contains("file-workers=4;", actual.PerformanceSummary);
+        Assert.Contains("parallel-source-io=True", actual.PerformanceSummary);
         Assert.Equal(expected.FilesExtracted, files);
         Assert.Equal(expected.BytesExtracted, bytes);
         Assert.Equal(expected.FilesExtracted, actual.FilesExtracted);
@@ -243,7 +246,7 @@ public sealed class ExtractionEngineTests
             if (value.CurrentPath == "data/payload.bin") cancellation.Cancel();
         });
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => extractor.ExtractAsync(
-            new ExtractionRequest(generated, workspace.Root), progress, cancellation.Token));
+            new ExtractionRequest(generated, workspace.Root) { Order = ExtractionOrder.Alphabetical, ProgressInterval = TimeSpan.Zero }, progress, cancellation.Token));
         var empty = Path.Combine(workspace.Root, "data", "empty.bin");
         File.SetLastWriteTimeUtc(empty, new DateTime(2024, 1, 1, 0, 0, 0, DateTimeKind.Utc));
         var timestamp = File.GetLastWriteTimeUtc(empty);
@@ -257,20 +260,32 @@ public sealed class ExtractionEngineTests
     }
 
     [Fact]
-    public async Task ResumeRejectsSameLengthCorruptionWithoutWritingMissingFiles()
+    public async Task ResumeReportsSameLengthCorruptionAsConflictAndStillExtractsMissingFiles()
     {
         using var workspace = new TestDirectory();
         using var package = CreatePackage(out var payload);
+        var original = payload.ToArray();
         Directory.CreateDirectory(Path.Combine(workspace.Root, "data"));
         var output = Path.Combine(workspace.Root, "data", "payload.bin");
         payload[0] ^= 0xff;
         await File.WriteAllBytesAsync(output, payload);
 
-        var error = await Assert.ThrowsAsync<PkgExtractionException>(() => new OpenOrbisPkgExtractor().ExtractAsync(
+        var error = await Assert.ThrowsAsync<ExtractionConflictException>(() => new OpenOrbisPkgExtractor().ExtractAsync(
             new ExtractionRequest(package, workspace.Root, ResumeExistingFiles: true)));
         Assert.Contains("data/payload.bin", error.Message);
+        var conflict = Assert.Single(error.Result.Conflicts);
+        Assert.Equal(FileRecoveryState.IncorrectHash, conflict.State);
+        // The mismatching file is never overwritten without an explicit repair.
         Assert.Equal(payload, await File.ReadAllBytesAsync(output));
-        Assert.False(File.Exists(Path.Combine(workspace.Root, "data", "empty.bin")));
+        // Resume is not all-or-nothing: missing files were still extracted.
+        Assert.True(File.Exists(Path.Combine(workspace.Root, "data", "empty.bin")));
+        Assert.True(File.Exists(Path.Combine(workspace.Root, "sce_sys", "param.sfo")));
+
+        var repaired = await new OpenOrbisPkgExtractor().ExtractAsync(
+            new ExtractionRequest(package, workspace.Root, ResumeExistingFiles: true) { RepairConflicts = true });
+        Assert.Equal(1, repaired.FilesRepaired);
+        Assert.Equal(original, await File.ReadAllBytesAsync(output));
+        Assert.Empty(Directory.GetFiles(workspace.Root, "*.tmp", SearchOption.AllDirectories));
     }
 
     [Fact]
@@ -279,24 +294,39 @@ public sealed class ExtractionEngineTests
         using var workspace = new TestDirectory();
         using var package = CreatePackage(out _);
         var destination = new NonSeekableExistingDestination();
-        var error = await Assert.ThrowsAsync<PkgExtractionException>(() => new OpenOrbisPkgExtractor().ExtractAsync(
+        var error = await Assert.ThrowsAsync<ExtractionConflictException>(() => new OpenOrbisPkgExtractor().ExtractAsync(
             new ExtractionRequest(package, workspace.Root, Destination: destination, ResumeExistingFiles: true)));
         Assert.Contains("data/empty.bin", error.Message);
+        Assert.Equal(FileRecoveryState.IncorrectSize, Assert.Single(error.Result.Conflicts).State);
+        Assert.DoesNotContain("data/empty.bin", destination.Created);
+        Assert.Contains("data/payload.bin", destination.Created);
     }
 
     private sealed class NonSeekableExistingDestination : IResumableExtractionDestination
     {
+        public List<string> Created { get; } = [];
+
         public Task<Stream?> OpenExistingFileAsync(string relativePath, CancellationToken cancellationToken = default) =>
             Task.FromResult<Stream?>(relativePath == "data/empty.bin" ? new ForwardOnlyStream([1]) : null);
 
-        public Task<Stream> CreateTemporaryFileAsync(string relativePath, CancellationToken cancellationToken = default) =>
-            throw new InvalidOperationException("Resume must verify all existing files before opening any output.");
+        public Task<Stream> CreateTemporaryFileAsync(string relativePath, CancellationToken cancellationToken = default)
+        {
+            Assert.NotEqual("data/empty.bin", relativePath);
+            lock (Created) Created.Add(relativePath);
+            return Task.FromResult<Stream>(new MemoryStream());
+        }
 
-        public Task CommitAsync(Stream temporaryFile, string relativePath, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
+        public Task CommitAsync(Stream temporaryFile, string relativePath, CancellationToken cancellationToken = default)
+        {
+            temporaryFile.Dispose();
+            return Task.CompletedTask;
+        }
 
-        public Task DeleteTemporaryFileAsync(Stream temporaryFile, CancellationToken cancellationToken = default) =>
-            throw new NotSupportedException();
+        public Task DeleteTemporaryFileAsync(Stream temporaryFile, CancellationToken cancellationToken = default)
+        {
+            temporaryFile.Dispose();
+            return Task.CompletedTask;
+        }
     }
 
     [Fact]
