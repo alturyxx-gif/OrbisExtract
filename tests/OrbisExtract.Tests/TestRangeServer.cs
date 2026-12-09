@@ -18,7 +18,8 @@ public sealed class TestRangeServer : IDisposable
     {
         this.data = data;
         int port = FreePort();
-        Prefix = $"http://127.0.0.1:{port}/";
+        // http.sys on Windows allows non-elevated "localhost" registrations; elsewhere use IPv4 directly.
+        Prefix = OperatingSystem.IsWindows() ? $"http://localhost:{port}/" : $"http://127.0.0.1:{port}/";
         listener.Prefixes.Add(Prefix);
         listener.Start();
         loop = Task.Run(AcceptLoopAsync);

@@ -3,6 +3,10 @@ name: Pull request checks
 on:
   pull_request:
   workflow_dispatch:
+  push:
+    branches:
+      - 'remote-extraction-optimization'
+      - 'claude/**'
 
 permissions:
   contents: read
@@ -30,3 +34,17 @@ jobs:
       - name: Check Android update configuration
         if: runner.os == 'Linux'
         run: python3 tests/check_android_updates.py
+      - name: Benchmark smoke run (synthetic data)
+        if: runner.os == 'Linux'
+        run: >-
+          dotnet run -c Release --project benchmarks/OrbisExtract.Benchmarks --
+          --small 400 --large 2 --large-mib 8 --latency-ms 10 --bandwidth-mibps 40
+          --out benchmark-smoke.md
+      - name: Upload benchmark smoke results
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-smoke
+          path: benchmark-smoke.md
+          if-no-files-found: error
+          retention-days: 14

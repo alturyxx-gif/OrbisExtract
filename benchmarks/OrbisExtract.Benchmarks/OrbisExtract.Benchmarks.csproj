@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <IsPackable>false</IsPackable>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\OrbisExtract.Core\OrbisExtract.Core.csproj" />
+    <ProjectReference Include="..\..\src\OrbisExtract.Infrastructure.OpenOrbis\OrbisExtract.Infrastructure.OpenOrbis.csproj" />
+    <!-- Shared fixtures: synthetic package builder and fault-injecting HTTP range server. -->
+    <Compile Include="..\..\tests\OrbisExtract.Tests\TestPackages.cs" Link="Fixtures\TestPackages.cs" />
+    <Compile Include="..\..\tests\OrbisExtract.Tests\TestRangeServer.cs" Link="Fixtures\TestRangeServer.cs" />
+  </ItemGroup>
+</Project>
