@@ -24,16 +24,16 @@ public static class Program
         if (options.Child is { } childScenario) return await RunChildAsync(childScenario, options);
         Console.WriteLine($"Building synthetic package: {options.SmallFiles} small files (0–{options.SmallFileMaxKiB} KiB), " +
             $"{options.LargeFiles} × {options.LargeFileMiB} MiB…");
-        var package = TestPackages.Build(new TestPackages.Spec(options.SmallFiles, options.SmallFileMaxKiB * 1024,
-            options.LargeFiles, options.LargeFileMiB * 1024 * 1024, Seed: 1234, Directories: 24), out var files);
-        long payload = files.Values.Sum(file => (long)file.Length);
-        Console.WriteLine($"Package: {package.Length / 1048576.0:F1} MiB; payload {files.Count} files, {payload / 1048576.0:F1} MiB; " +
-            $"{files.Values.Count(file => file.Length < 1024 * 1024) * 100.0 / files.Count:F1}% under 1 MiB.");
-        Console.WriteLine($"Simulated provider: {options.LatencyMs} ms per read call, {options.BandwidthMiBps} MiB/s.");
-
+        // The package is written to disk and never held in one array, so it may exceed 2 GiB.
         var work = Directory.CreateTempSubdirectory("orbisextract-bench-").FullName;
         var packagePath = Path.Combine(work, "package.pkg");
-        await File.WriteAllBytesAsync(packagePath, package);
+        var files = TestPackages.BuildToFile(new TestPackages.Spec(options.SmallFiles, options.SmallFileMaxKiB * 1024,
+            options.LargeFiles, options.LargeFileMiB * 1024 * 1024, Seed: 1234, Directories: options.Directories), packagePath);
+        long packageLength = new FileInfo(packagePath).Length;
+        long payload = files.Values.Sum();
+        Console.WriteLine($"Package: {packageLength / 1048576.0:F1} MiB; payload {files.Count} files, {payload / 1048576.0:F1} MiB; " +
+            $"{files.Values.Count(size => size < 1024 * 1024) * 100.0 / files.Count:F1}% under 1 MiB.");
+        Console.WriteLine($"Simulated provider: {options.LatencyMs} ms per read call, {options.BandwidthMiBps} MiB/s.");
         var results = new List<Result>();
         Dictionary<string, string>? reference = null;
         try
@@ -54,8 +54,8 @@ public static class Program
                 Directory.Delete(output, recursive: true);
             }
 
-            var random = await RandomAccessAsync(package, options);
-            var report = Render(options, package.Length, files.Count, payload, results, random);
+            var random = await RandomAccessAsync(packagePath, options);
+            var report = Render(options, packageLength, files.Count, payload, results, random);
             Console.WriteLine();
             Console.WriteLine(report);
             if (options.Output is { } path) await File.WriteAllTextAsync(path, report);
@@ -67,25 +67,25 @@ public static class Program
         }
     }
 
-    private sealed record Scenario(string Name, string Description, Func<byte[], BenchmarkOptions, Task<(Stream Source, Func<SourceStatisticsSnapshot?> Stats, IDisposable? Server)>> Open,
+    private sealed record Scenario(string Name, string Description, Func<string, BenchmarkOptions, Task<(Stream Source, Func<SourceStatisticsSnapshot?> Stats, IDisposable? Server)>> Open,
         bool Legacy, int Workers, ExtractionOrder Order);
 
     private static IEnumerable<Scenario> Scenarios(BenchmarkOptions o)
     {
-        Task<(Stream, Func<SourceStatisticsSnapshot?>, IDisposable?)> Provider(byte[] data, Func<SimulatedProviderStream, Stream> wrap)
+        Task<(Stream, Func<SourceStatisticsSnapshot?>, IDisposable?)> Provider(string data, Func<SimulatedProviderStream, Stream> wrap)
         {
             var provider = new SimulatedProviderStream(data, TimeSpan.FromMilliseconds(o.LatencyMs), o.BandwidthMiBps * 1048576L);
             var stream = wrap(provider);
             return Task.FromResult<(Stream, Func<SourceStatisticsSnapshot?>, IDisposable?)>((stream,
                 () => provider.Snapshot(stream as ISourceStatisticsProvider), provider));
         }
-        async Task<(Stream, Func<SourceStatisticsSnapshot?>, IDisposable?)> Http(byte[] data, int transportWorkers, long perConnection)
+        async Task<(Stream, Func<SourceStatisticsSnapshot?>, IDisposable?)> Http(string data, int transportWorkers, long perConnection)
         {
-            var server = new TestRangeServer(data)
+            var server = TestRangeServer.FromFile(data);
+            server.Latency = TimeSpan.FromMilliseconds(o.LatencyMs);
+            server.BandwidthPerConnection = perConnection;
             {
-                Latency = TimeSpan.FromMilliseconds(o.LatencyMs),
-                BandwidthPerConnection = perConnection,
-            };
+            }
             var stream = await RemotePackage.OpenAsync(server.Url(), new HttpRangeOptions { AllowInsecureHttp = true, Workers = transportWorkers });
             return (stream, () => stream.GetStatistics(), server);
         }
@@ -139,7 +139,7 @@ public static class Program
 
     private static async Task<int> RunChildAsync(string name, BenchmarkOptions options)
     {
-        var package = await File.ReadAllBytesAsync(options.Package!);
+        var package = options.Package!;
         var scenario = Scenarios(options).Single(item => item.Name == name);
         GC.Collect();
         GC.WaitForPendingFinalizers();
@@ -175,13 +175,14 @@ public static class Program
     private sealed record RandomResult(string Name, double Seconds, long Requests, long Bytes);
 
     /// <summary>Random and sequential 64 KiB reads through each buffering strategy.</summary>
-    private static async Task<List<RandomResult>> RandomAccessAsync(byte[] package, BenchmarkOptions options)
+    private static async Task<List<RandomResult>> RandomAccessAsync(string packagePath, BenchmarkOptions options)
     {
         var list = new List<RandomResult>();
         foreach (var pattern in new[] { "sequential", "random-local", "random-uniform" })
         foreach (var kind in new[] { "BufferedStream-256KiB", "WindowedReadStream-4MiBx8" })
         {
-            var provider = new SimulatedProviderStream(package, TimeSpan.FromMilliseconds(options.LatencyMs), options.BandwidthMiBps * 1048576L);
+            long packageLength = new FileInfo(packagePath).Length;
+            var provider = new SimulatedProviderStream(packagePath, TimeSpan.FromMilliseconds(options.LatencyMs), options.BandwidthMiBps * 1048576L);
             Stream stream = kind.StartsWith("Buffered") ? new BufferedStream(provider, 256 * 1024) : new WindowedReadStream(provider);
             var random = new Random(99);
             var buffer = new byte[64 * 1024];
@@ -191,10 +192,10 @@ public static class Program
             {
                 position = pattern switch
                 {
-                    "sequential" => (position + buffer.Length) % (package.Length - buffer.Length),
+                    "sequential" => (position + buffer.Length) % (packageLength - buffer.Length),
                     // Jumps within a few MiB of a slowly advancing region, like interleaved small files.
-                    "random-local" => Math.Min(package.Length - buffer.Length, (region += 96 * 1024) + random.Next(0, 6 * 1024 * 1024)),
-                    _ => random.NextInt64(0, package.Length - buffer.Length),
+                    "random-local" => Math.Min(packageLength - buffer.Length, (region += 96 * 1024) + random.Next(0, 6 * 1024 * 1024)),
+                    _ => random.NextInt64(0, packageLength - buffer.Length),
                 };
                 stream.Position = position;
                 await stream.ReadExactlyAsync(buffer);
@@ -216,7 +217,7 @@ public static class Program
         text.AppendLine($"- Simulated source: {o.LatencyMs} ms latency per read call/request, {o.BandwidthMiBps} MiB/s total bandwidth");
         text.AppendLine($"- Runtime: .NET {Environment.Version}, {Environment.ProcessorCount} logical CPUs, {System.Runtime.InteropServices.RuntimeInformation.OSDescription}");
         text.AppendLine();
-        text.AppendLine("Peak RSS is measured per scenario in a separate process (Linux VmHWM, reset after loading the package into memory); it includes the runtime, the extraction pipeline and, for HTTP scenarios, the in-process test server.");
+        text.AppendLine("Peak RSS is measured per scenario in a separate process (Linux VmHWM, reset just before the scenario starts; the package is read from disk, not held in memory); it includes the runtime, the extraction pipeline and, for HTTP scenarios, the in-process test server.");
         text.AppendLine();
         text.AppendLine("| Scenario | Time (s) | Payload MiB/s | Source requests | Source MiB read | Cache hit rate | Peak RSS above baseline (MiB) | Managed allocations (MiB) | Peak cache buffers (MiB) | Avg create+commit (ms) | Output identical |");
         text.AppendLine("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|");
@@ -234,7 +235,7 @@ public static class Program
 
     private sealed class BenchmarkOptions
     {
-        public int SmallFiles = 3000, SmallFileMaxKiB = 64, LargeFiles = 4, LargeFileMiB = 16, LatencyMs = 15, BandwidthMiBps = 20;
+        public int Directories = 24, SmallFiles = 3000, SmallFileMaxKiB = 64, LargeFiles = 4, LargeFileMiB = 16, LatencyMs = 15, BandwidthMiBps = 20;
         public string? Output, Child, Package, OutputDirectory;
         public HashSet<string> Only = [];
 
@@ -247,6 +248,7 @@ public static class Program
                 switch (args[i])
                 {
                     case "--small": o.SmallFiles = int.Parse(Next()); break;
+                    case "--directories": o.Directories = int.Parse(Next()); break;
                     case "--small-max-kib": o.SmallFileMaxKiB = int.Parse(Next()); break;
                     case "--large": o.LargeFiles = int.Parse(Next()); break;
                     case "--large-mib": o.LargeFileMiB = int.Parse(Next()); break;
@@ -269,8 +271,10 @@ public static class Program
 /// Models a remote document provider (SAF/RSAF): every read call pays a round-trip latency
 /// plus transfer time at a fixed bandwidth. Seeking is free; calls are serialized.
 /// </summary>
-public sealed class SimulatedProviderStream(byte[] data, TimeSpan latency, long bytesPerSecond) : Stream
+public sealed class SimulatedProviderStream(string path, TimeSpan latency, long bytesPerSecond) : Stream
 {
+    private readonly Microsoft.Win32.SafeHandles.SafeFileHandle file = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+    private readonly long length = new FileInfo(path).Length;
     private readonly object sync = new();
     private long position;
     public long Calls;
@@ -278,7 +282,7 @@ public sealed class SimulatedProviderStream(byte[] data, TimeSpan latency, long 
     public override bool CanRead => true;
     public override bool CanSeek => true;
     public override bool CanWrite => false;
-    public override long Length => data.Length;
+    public override long Length => length;
     public override long Position { get => position; set => position = value; }
 
     public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
@@ -287,10 +291,11 @@ public sealed class SimulatedProviderStream(byte[] data, TimeSpan latency, long 
     {
         lock (sync)
         {
-            int n = (int)Math.Max(0, Math.Min(buffer.Length, data.Length - position));
+            int n = (int)Math.Max(0, Math.Min(buffer.Length, length - position));
             var delay = latency + TimeSpan.FromSeconds((double)n / bytesPerSecond);
             if (delay > TimeSpan.Zero) PreciseSleep(delay);
-            data.AsSpan((int)position, n).CopyTo(buffer);
+            for (int done = 0; done < n;)
+                done += RandomAccess.Read(file, buffer.Slice(done, n - done), position + done);
             position += n;
             Interlocked.Increment(ref Calls);
             Interlocked.Add(ref BytesRead, n);
@@ -320,11 +325,12 @@ public sealed class SimulatedProviderStream(byte[] data, TimeSpan latency, long 
 
     public override long Seek(long offset, SeekOrigin origin) => position = origin switch
     {
-        SeekOrigin.Begin => offset, SeekOrigin.Current => position + offset, _ => data.Length + offset,
+        SeekOrigin.Begin => offset, SeekOrigin.Current => position + offset, _ => length + offset,
     };
     public override void Flush() { }
     public override void SetLength(long value) => throw new NotSupportedException();
     public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    protected override void Dispose(bool disposing) { if (disposing) file.Dispose(); base.Dispose(disposing); }
 }
 
 /// <summary>Measures destination create and commit latency.</summary>

@@ -11,10 +11,31 @@ public sealed class TestRangeServer : IDisposable
     private readonly HttpListener listener = new();
     private readonly CancellationTokenSource stop = new();
     private readonly Task loop;
-    private byte[] data;
-    private int requestCount;
+    /// <summary>Served content: an in-memory array or a file read with positional I/O.</summary>
+    private sealed class Content(long length, Action<long, Memory<byte>> read)
+    {
+        public long Length { get; } = length;
+        public void Read(long offset, Memory<byte> destination) => read(offset, destination);
+        public static Content Of(byte[] bytes) => new(bytes.Length, (offset, destination) => bytes.AsMemory((int)offset, destination.Length).CopyTo(destination));
+    }
 
-    public TestRangeServer(byte[] data)
+    private Content data;
+    private int requestCount;
+    private Microsoft.Win32.SafeHandles.SafeFileHandle? file;
+
+    /// <summary>Serves a file without loading it into memory (for packages larger than 2 GiB).</summary>
+    public static TestRangeServer FromFile(string path)
+    {
+        var handle = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        long length = RandomAccess.GetLength(handle);
+        var server = new TestRangeServer(new Content(length, (offset, destination) => RandomAccess.Read(handle, destination.Span, offset)));
+        server.file = handle;
+        return server;
+    }
+
+    public TestRangeServer(byte[] data) : this(Content.Of(data)) { }
+
+    private TestRangeServer(Content data)
     {
         this.data = data;
         int port = FreePort();
@@ -50,7 +71,7 @@ public sealed class TestRangeServer : IDisposable
     public int MaxConcurrent;
     private int concurrent;
 
-    public void Replace(byte[] next, string etag) { data = next; ETag = etag; LastModified = LastModified?.AddMinutes(1); }
+    public void Replace(byte[] next, string etag) { data = Content.Of(next); ETag = etag; LastModified = LastModified?.AddMinutes(1); }
 
     private static int FreePort()
     {
@@ -95,7 +116,7 @@ public sealed class TestRangeServer : IDisposable
             {
                 response.StatusCode = 200;
                 response.ContentLength64 = snapshot.Length;
-                await WriteAsync(response, snapshot, 0, Math.Min(snapshot.Length, 64 * 1024));
+                await WriteAsync(response, snapshot, 0, (int)Math.Min(snapshot.Length, 64 * 1024));
                 response.Abort();
                 return;
             }
@@ -146,15 +167,17 @@ public sealed class TestRangeServer : IDisposable
         }
     }
 
-    private async Task WriteAsync(HttpListenerResponse response, byte[] snapshot, long offset, int count)
+    private async Task WriteAsync(HttpListenerResponse response, Content snapshot, long offset, int count)
     {
         const int Chunk = 64 * 1024;
         var watch = Stopwatch.StartNew();
+        var buffer = new byte[Chunk];
         long sent = 0;
         while (sent < count)
         {
             int n = (int)Math.Min(Chunk, count - sent);
-            await response.OutputStream.WriteAsync(snapshot.AsMemory((int)(offset + sent), n), stop.Token);
+            snapshot.Read(offset + sent, buffer.AsMemory(0, n));
+            await response.OutputStream.WriteAsync(buffer.AsMemory(0, n), stop.Token);
             sent += n;
             Interlocked.Add(ref BytesServed, n);
             if (BandwidthPerConnection > 0)
@@ -170,5 +193,6 @@ public sealed class TestRangeServer : IDisposable
         stop.Cancel();
         try { listener.Stop(); listener.Close(); } catch { }
         try { loop.Wait(TimeSpan.FromSeconds(5)); } catch { }
+        file?.Dispose();
     }
 }
