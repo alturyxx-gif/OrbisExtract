@@ -23,6 +23,7 @@ OrbisExtract is an open-source PS4 PKG extractor for Windows, Linux and Android,
 - Preview game artwork, title and version.
 - Pause or cancel extraction, with progress, logs and local history.
 - Offline extraction and English/Portuguese interface.
+- Remote PKGs over HTTPS range requests and fast extraction from Android document providers (SAF/RSAF), with bounded memory, crash-safe resume and repair. See [docs/REMOTE_EXTRACTION.md](docs/REMOTE_EXTRACTION.md).
 
 ### Downloads
 

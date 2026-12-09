@@ -170,8 +170,11 @@ public sealed class WindowedReadStreamTests
             Assert.Equal(data.AsSpan((int)offset, 1000).ToArray(), buffer);
         }));
         await Task.WhenAll(reads);
-        Assert.Equal(4, stream.GetStatistics().Requests);
-        Assert.True(stream.GetStatistics().DeduplicatedRequests > 0);
+        var stats = stream.GetStatistics();
+        Assert.Equal(4, stats.Requests);
+        // Every other read either joined an in-flight fetch or hit the cache; the split depends
+        // on thread scheduling, but no read issued a second fetch.
+        Assert.Equal(28, stats.CacheHits + stats.DeduplicatedRequests);
     }
 
     [Fact]
