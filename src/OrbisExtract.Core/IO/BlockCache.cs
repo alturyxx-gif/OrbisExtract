@@ -75,8 +75,12 @@ public sealed class BlockCache : IPositionalReader, ISourceStatisticsProvider, I
     private long stamp;
     private bool disposed;
 
-    public BlockCache(IRangeFetcher fetcher, BlockCacheOptions? options = null)
+    private readonly bool ownsFetcher;
+
+    public BlockCache(IRangeFetcher fetcher, BlockCacheOptions? options = null, SourceStatistics? statistics = null, bool ownsFetcher = true)
     {
+        Statistics = statistics ?? new SourceStatistics();
+        this.ownsFetcher = ownsFetcher;
         this.fetcher = fetcher ?? throw new ArgumentNullException(nameof(fetcher));
         this.options = options ?? new BlockCacheOptions();
         this.options.Validate();
@@ -92,7 +96,13 @@ public sealed class BlockCache : IPositionalReader, ISourceStatisticsProvider, I
 
     public long Length { get; }
     public int BlockSize => options.BlockSize;
-    public SourceStatistics Statistics { get; } = new();
+    public SourceStatistics Statistics { get; }
+
+    /// <summary>True when the block is cached or being fetched.</summary>
+    public bool IsResident(long index)
+    {
+        lock (gate) return blocks.ContainsKey(index);
+    }
     public SourceStatisticsSnapshot GetStatistics() => Statistics.Snapshot();
 
     /// <summary>Bytes currently held in buffers owned by this cache.</summary>
@@ -506,7 +516,7 @@ public sealed class BlockCache : IPositionalReader, ISourceStatisticsProvider, I
             blocks.Clear();
             lru.Clear();
         }
-        fetcher.Dispose();
+        if (ownsFetcher) fetcher.Dispose();
         disposal.Dispose();
         signal.Dispose();
     }

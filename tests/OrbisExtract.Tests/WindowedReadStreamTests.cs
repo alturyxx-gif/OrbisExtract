@@ -200,6 +200,43 @@ public sealed class WindowedReadStreamTests
     }
 
     [Fact]
+    public void RandomReadsUseSmallBlocksWhileSequentialReadsUseLargeBlocks()
+    {
+        const int large = 1024 * 1024, smallBlock = 64 * 1024;
+        var data = Data(32 * large);
+        using var source = new CountingStream(data);
+        var options = new WindowedReadStreamOptions
+        {
+            BlockSize = large, CacheBlocks = 4, PrefetchBytes = 0,
+            RandomAccessBlockSize = smallBlock, RandomAccessCacheBlocks = 8,
+        };
+        using var stream = new WindowedReadStream(source, default, options);
+        var random = new Random(4);
+        var buffer = new byte[4096];
+        for (int i = 0; i < 50; i++)
+        {
+            long offset = (long)random.Next(0, 32) * large + random.Next(0, large - buffer.Length);
+            Assert.Equal(buffer.Length, stream.ReadAt(offset, buffer));
+            Assert.Equal(data.AsSpan((int)offset, buffer.Length).ToArray(), buffer);
+        }
+        var randomStats = stream.GetStatistics();
+        // Isolated reads fetched small blocks, not 1 MiB blocks.
+        Assert.True(randomStats.BytesDownloaded <= 50L * 2 * smallBlock, $"downloaded {randomStats.BytesDownloaded}");
+
+        stream.Position = 5L * large;
+        var chunk = new byte[256 * 1024];
+        for (int i = 0; i < 16; i++) stream.ReadExactly(chunk);
+        var sequential = stream.GetStatistics();
+        long requests = sequential.Requests - randomStats.Requests;
+        // 4 MiB read sequentially: one small fetch before promotion, then about four large blocks.
+        Assert.InRange(requests, 4, 7);
+        stream.Position = 5L * large;
+        var verify = new byte[4 * large];
+        stream.ReadExactly(verify);
+        Assert.Equal(data.AsSpan(5 * large, 4 * large).ToArray(), verify);
+    }
+
+    [Fact]
     public void SharedBudgetLimitsTwoCachesTogether()
     {
         var budget = new MemoryBudget(3L * Block);

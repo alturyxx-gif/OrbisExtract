@@ -12,12 +12,28 @@ public sealed record WindowedReadStreamOptions
     /// <summary>When false (default) disposing this stream leaves the source open.</summary>
     public bool OwnsSource { get; init; }
     public MemoryBudget? Budget { get; init; }
+    /// <summary>
+    /// Block size used for isolated random reads (0 disables). Keeps random access from
+    /// fetching whole large blocks; sequential access still uses <see cref="BlockSize"/>.
+    /// </summary>
+    public int RandomAccessBlockSize { get; init; } = 256 * 1024;
+    /// <summary>Capacity of the random-access cache in blocks.</summary>
+    public int RandomAccessCacheBlocks { get; init; } = 16;
 
     internal BlockCacheOptions ToCacheOptions() => new()
     {
         BlockSize = BlockSize,
         CapacityBlocks = CacheBlocks,
         PrefetchBytes = PrefetchBytes,
+        Workers = Workers,
+        Budget = Budget,
+    };
+
+    internal BlockCacheOptions? ToRandomCacheOptions() => RandomAccessBlockSize <= 0 || RandomAccessBlockSize >= BlockSize ? null : new()
+    {
+        BlockSize = RandomAccessBlockSize,
+        CapacityBlocks = RandomAccessCacheBlocks,
+        PrefetchBytes = 0,
         Workers = Workers,
         Budget = Budget,
     };
@@ -32,7 +48,7 @@ public sealed record WindowedReadStreamOptions
 /// </summary>
 public sealed class WindowedReadStream : Stream, IPositionalReader, ISourceStatisticsProvider
 {
-    private readonly BlockCache cache;
+    private readonly AdaptiveBlockCache cache;
     private readonly CancellationToken token;
     private long position;
     private bool disposed;
@@ -45,11 +61,15 @@ public sealed class WindowedReadStream : Stream, IPositionalReader, ISourceStati
     public WindowedReadStream(IRangeFetcher fetcher, CancellationToken token = default, WindowedReadStreamOptions? options = null)
     {
         ArgumentNullException.ThrowIfNull(fetcher);
-        cache = new BlockCache(fetcher, (options ?? new WindowedReadStreamOptions()).ToCacheOptions());
+        options ??= new WindowedReadStreamOptions();
+        cache = new AdaptiveBlockCache(fetcher, options.ToCacheOptions(), options.ToRandomCacheOptions());
         this.token = token;
+        SourceInfo = (fetcher as OrbisExtract.Core.Remote.HttpRangeFetcher)?.Info;
     }
 
     public SourceStatistics Statistics => cache.Statistics;
+    /// <summary>Validators of a remote source (redacted URL, ETag, Last-Modified), when remote.</summary>
+    public OrbisExtract.Core.Remote.RemoteObjectInfo? SourceInfo { get; }
     public SourceStatisticsSnapshot GetStatistics() => cache.GetStatistics();
     public long ResidentBytes => cache.ResidentBytes;
     public int BlockSize => cache.BlockSize;
