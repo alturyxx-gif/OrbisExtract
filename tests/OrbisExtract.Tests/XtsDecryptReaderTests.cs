@@ -41,12 +41,44 @@ public class XtsDecryptReaderTests
         Assert.Equal(0L, timings.DecompressionTicks);
     }
 
+    [Fact]
+    public async Task ConcurrentReadsFromPooledContextsMatchSequentialDecryption()
+    {
+        const int sectorSize = 4096;
+        var dataKey = Enumerable.Range(0, 16).Select(i => (byte)(i * 3)).ToArray();
+        var tweakKey = Enumerable.Range(0, 16).Select(i => (byte)(i * 5)).ToArray();
+        var plaintext = new byte[sectorSize * 64];
+        new Random(7).NextBytes(plaintext);
+        var ciphertext = (byte[])plaintext.Clone();
+        var reference = new XtsBlockTransform(dataKey, tweakKey);
+        for (int i = 1; i < 64; i++)
+        {
+            var sector = plaintext.AsSpan(i * sectorSize, sectorSize).ToArray();
+            reference.EncryptSector(sector, (ulong)i);
+            sector.CopyTo(ciphertext, i * sectorSize);
+        }
+        using var reader = new XtsDecryptReader(new BytesReader(ciphertext), dataKey, tweakKey, 1, sectorSize);
+        await Task.WhenAll(Enumerable.Range(0, 16).Select(worker => Task.Run(() =>
+        {
+            var random = new Random(worker);
+            for (int i = 0; i < 200; i++)
+            {
+                int position = random.Next(0, plaintext.Length - 1);
+                int count = random.Next(1, Math.Min(70000, plaintext.Length - position));
+                var actual = new byte[count];
+                reader.Read(position, actual, 0, count);
+                Assert.Equal(plaintext.AsSpan(position, count).ToArray(), actual);
+            }
+        })));
+    }
+
     private sealed class BytesReader(byte[] bytes) : IMemoryReader
     {
-        public int ReadCalls { get; private set; }
+        private int readCalls;
+        public int ReadCalls => Volatile.Read(ref readCalls);
         public void Read(long pos, byte[] buf, int offset, int count)
         {
-            ReadCalls++;
+            Interlocked.Increment(ref readCalls);
             Array.Copy(bytes, pos, buf, offset, count);
         }
         public void Dispose() { }

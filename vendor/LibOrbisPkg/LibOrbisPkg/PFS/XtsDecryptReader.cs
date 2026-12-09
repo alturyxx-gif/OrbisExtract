@@ -23,6 +23,10 @@ namespace LibOrbisPkg.PFS
     private IMemoryReader reader;
     private static byte[] zeroes = new byte[16];
     private readonly ReadTimings timings;
+    // Cipher contexts are not thread-safe; pool them so concurrent readers each take
+    // their own instead of creating native AES handles on every read.
+    private readonly System.Collections.Concurrent.ConcurrentBag<Ctx> contexts = new System.Collections.Concurrent.ConcurrentBag<Ctx>();
+    private const int MaxPooledContexts = 16;
 
     /// <summary>
     /// Creates an AES-XTS-128 stream.
@@ -45,20 +49,20 @@ namespace LibOrbisPkg.PFS
       Ctx context,
       byte[] sector,
       ulong sectorNum)
-      => DecryptSectors(context, sector, sectorNum, sector.Length);
+      => DecryptSectors(context, sector, sector.Length, sectorNum, sector.Length);
 
-    private static unsafe void DecryptSectors(Ctx context, byte[] sector, ulong sectorNum, int blockSize)
+    private static unsafe void DecryptSectors(Ctx context, byte[] sector, int length, ulong sectorNum, int blockSize)
     {
       byte[] tweak = context.tweak,
         encryptedTweak = context.encryptedTweak,
         xor = context.xor;
 
-      if (sector.Length % 16 != 0)
+      if (length % 16 != 0 || length > sector.Length)
         throw new ArgumentException("XTS sector must contain complete AES blocks.", nameof(sector));
-      if (xor.Length < sector.Length)
-        xor = context.xor = new byte[sector.Length];
-      if (context.sectorTweaks.Length < sector.Length)
-        context.sectorTweaks = new byte[sector.Length];
+      if (xor.Length < length)
+        xor = context.xor = new byte[length];
+      if (context.sectorTweaks.Length < length)
+        context.sectorTweaks = new byte[length];
 
       // Reset tweak to sector number
       Buffer.BlockCopy(BitConverter.GetBytes(sectorNum), 0, tweak, 0, 8);
@@ -70,7 +74,7 @@ namespace LibOrbisPkg.PFS
         fixed (byte* sectorBytes = sector)
         fixed (byte* tweakBytes = context.sectorTweaks)
         {
-          for (int blockOffset = 0; blockOffset < sector.Length; blockOffset += blockSize)
+          for (int blockOffset = 0; blockOffset < length; blockOffset += blockSize)
           {
             BinaryPrimitives.WriteUInt64LittleEndian(tweak, sectorNum + (ulong)(blockOffset / blockSize));
             tweakEncryptor.TransformBlock(tweak, 0, 16, encryptedTweak, 0);
@@ -95,12 +99,12 @@ namespace LibOrbisPkg.PFS
           }
         }
         // ECB permits batching independent XTS sectors in one native data call.
-        decryptor.TransformBlock(sector, 0, sector.Length, xor, 0);
+        decryptor.TransformBlock(sector, 0, length, xor, 0);
         fixed (byte* sectorBytes = sector)
         fixed (byte* xorBytes = xor)
         fixed (byte* tweakBytes = context.sectorTweaks)
         {
-          for (int i = 0; i < sector.Length; i += sizeof(ulong))
+          for (int i = 0; i < length; i += sizeof(ulong))
             *(ulong*)(sectorBytes + i) = *(ulong*)(xorBytes + i) ^ *(ulong*)(tweakBytes + i);
         }
       }
@@ -114,6 +118,7 @@ namespace LibOrbisPkg.PFS
       public byte[] xor;
       public byte[] encryptedTweak;
       public byte[] sectorTweaks = Array.Empty<byte>();
+      internal byte[] batch = Array.Empty<byte>();
       private ICryptoTransform decryptor;
       private ICryptoTransform tweakEncryptor;
       internal ICryptoTransform Decryptor => decryptor ??= cipher.CreateDecryptor();
@@ -135,13 +140,13 @@ namespace LibOrbisPkg.PFS
     /// - sectorBuf[] is filled with decrypted sector
     /// - position is updated
     /// </summary>
-    private void ReadSectorBuffer(Ctx ctx, int currentSector, byte[] sectorBuf)
+    private void ReadSectorBuffer(Ctx ctx, int currentSector, byte[] sectorBuf, int length)
     {
-      reader.Read((long)currentSector * sectorSize, sectorBuf, 0, sectorBuf.Length);
+      reader.Read((long)currentSector * sectorSize, sectorBuf, 0, length);
       if (currentSector >= cryptStartSector)
       {
         long started = timings == null ? 0 : System.Diagnostics.Stopwatch.GetTimestamp();
-        DecryptSectors(ctx, sectorBuf, (ulong)currentSector, (int)sectorSize);
+        DecryptSectors(ctx, sectorBuf, length, (ulong)currentSector, (int)sectorSize);
         if (timings != null)
           System.Threading.Interlocked.Add(ref timings.DecryptionTicks, System.Diagnostics.Stopwatch.GetTimestamp() - started);
       }
@@ -175,8 +180,22 @@ namespace LibOrbisPkg.PFS
       if (position < 0 || count < 0 || offset < 0 || offset > buffer.Length - count)
         throw new ArgumentOutOfRangeException();
       if (count == 0) return;
-      using var ctx = MakeCtx();
-      byte[] batch = Array.Empty<byte>();
+      if (!contexts.TryTake(out var ctx)) ctx = MakeCtx();
+      try
+      {
+        ReadCore(ctx, position, buffer, offset, count);
+      }
+      catch
+      {
+        ctx.Dispose();
+        throw;
+      }
+      if (contexts.Count < MaxPooledContexts) contexts.Add(ctx);
+      else ctx.Dispose();
+    }
+
+    private void ReadCore(Ctx ctx, long position, byte[] buffer, int offset, int count)
+    {
       while (count > 0)
       {
         var currentSector = checked((int)(position / sectorSize));
@@ -187,9 +206,10 @@ namespace LibOrbisPkg.PFS
         if (currentSector < cryptStartSector)
           sectors = Math.Min(sectors, (long)cryptStartSector - currentSector);
         int batchSize = checked((int)(sectors * sectorSize));
-        if (batch.Length != batchSize) batch = new byte[batchSize];
+        if (ctx.batch.Length < batchSize) ctx.batch = new byte[Math.Max(batchSize, 64 * 1024)];
+        var batch = ctx.batch;
         // Read only sectors intersecting the request, including partial ends.
-        ReadSectorBuffer(ctx, currentSector, batch);
+        ReadSectorBuffer(ctx, currentSector, batch, batchSize);
         int copied = Math.Min(batchSize - offsetIntoSector, count);
         Buffer.BlockCopy(batch, offsetIntoSector, buffer, offset, copied);
         position += copied;
@@ -200,7 +220,8 @@ namespace LibOrbisPkg.PFS
 
     public void Dispose()
     {
-      // We don't own the IMemoryReader, so do nothing.
+      // We don't own the IMemoryReader; only release pooled cipher contexts.
+      while (contexts.TryTake(out var ctx)) ctx.Dispose();
     }
   }
 }
