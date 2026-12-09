@@ -105,27 +105,15 @@ jobs:
         shell: bash
         env:
           SIGNING_KEYSTORE_BASE64: ${{ secrets.ANDROID_SIGNING_KEYSTORE_BASE64 }}
-          IS_DEFAULT_BRANCH: ${{ github.ref_name == github.event.repository.default_branch }}
         run: |
           set -euo pipefail
+          if [ -z "$SIGNING_KEYSTORE_BASE64" ]; then
+            echo "Missing ANDROID_SIGNING_KEYSTORE_BASE64; refusing to generate a different signing key."
+            exit 1
+          fi
           umask 077
           mkdir -p "$HOME/.local/share/orbisextract-signing"
-          if [ -z "$SIGNING_KEYSTORE_BASE64" ]; then
-            if [ "$IS_DEFAULT_BRANCH" = "true" ]; then
-              echo "Missing ANDROID_SIGNING_KEYSTORE_BASE64; refusing to generate a different signing key."
-              exit 1
-            fi
-            # Forks and development branches without the secret still get an installable APK,
-            # signed with a throwaway key. It cannot update an APK signed with the release key.
-            echo "::warning::ANDROID_SIGNING_KEYSTORE_BASE64 is not set; signing this development APK with an ephemeral key."
-            keytool -genkeypair -v -keystore "$HOME/.local/share/orbisextract-signing/development.jks" \
-              -alias androiddebugkey -storepass android -keypass android -keyalg RSA -keysize 2048 \
-              -validity 365 -dname "CN=OrbisExtract development build (ephemeral)"
-            echo "APK_SIGNING=ephemeral" >> "$GITHUB_ENV"
-          else
-            printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 --decode > "$HOME/.local/share/orbisextract-signing/development.jks"
-            echo "APK_SIGNING=repository" >> "$GITHUB_ENV"
-          fi
+          printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 --decode > "$HOME/.local/share/orbisextract-signing/development.jks"
           keytool -list -keystore "$HOME/.local/share/orbisextract-signing/development.jks" \
             -alias androiddebugkey -storepass android >/dev/null
           echo "APK_VERSION_CODE=$((1060000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_ENV"
@@ -180,7 +168,6 @@ jobs:
           cp "$SIGNED" artifacts/release/OrbisExtract.apk
           cp artifacts/android/signing-certificate.txt artifacts/release/signing-certificate.txt
           cp artifacts/android/package-info.txt artifacts/release/package-info.txt
-          echo "signing=$APK_SIGNING" > artifacts/release/signing-mode.txt
           "$APKSIGNER" verify artifacts/release/OrbisExtract.apk
           "$AAPT" dump badging artifacts/release/OrbisExtract.apk >/dev/null
           ls -lh artifacts/release/OrbisExtract.apk
