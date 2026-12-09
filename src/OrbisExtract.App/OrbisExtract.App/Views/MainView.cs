@@ -14,6 +14,7 @@ using Avalonia.Media.Imaging;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using OrbisExtract.Core;
+using OrbisExtract.Core.Recovery;
 using OrbisExtract.Infrastructure.OpenOrbis;
 using OrbisExtract.App.Updates;
 using OrbisExtract.App.Localization;
@@ -44,12 +45,22 @@ public sealed class MainView : UserControl
     private Uri? _artworkSourceUri, _artworkLicenseUri;
     private readonly ComboBox _previewPicker;
     private readonly Button _choosePackage;
+    private readonly TextBox _remoteUrl;
+    private readonly Button _addRemote;
 
     // Configuração
     private readonly TextBlock _destinationName;
     private readonly Button _chooseDestination;
     private readonly Button _extract;
     private readonly CheckBox _resumeExisting;
+    private readonly CheckBox _repairConflicts;
+
+    /// <summary>Checkpoints live in app-private storage; they never contain URLs or tokens.</summary>
+    private static readonly FileExtractionJournalStore CheckpointStore = new(Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OrbisExtract", "checkpoints"));
+
+    /// <summary>Concurrent file workers inside one package (spec default: 4).</summary>
+    private const int DefaultFileWorkers = 4;
 
     // Monitor
     private readonly TextBlock _stateTitle, _counter, _percent, _elapsed, _status;
@@ -83,7 +94,7 @@ public sealed class MainView : UserControl
     private bool _startupUpdateChecked;
 
     // Estado
-    private IReadOnlyList<IStorageFile> _packages = [];
+    private IReadOnlyList<PackageInput> _packages = [];
     private CancellationTokenSource? _previewRequest;
     private bool _selecting;
     private IStorageFolder? _destination;
@@ -160,10 +171,20 @@ public sealed class MainView : UserControl
         };
         _choosePackage = UiTheme.ActionButton("Selecionar arquivos PKG");
         _choosePackage.Click += async (_, _) => await ChoosePackageAsync();
+        _remoteUrl = new TextBox
+        {
+            PlaceholderText = "https://…/jogo.pkg",
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.NoWrap,
+            MaxHeight = 120,
+        };
+        _addRemote = UiTheme.OutlinedButton("Adicionar URL remota");
+        _addRemote.Click += (_, _) => AddRemotePackages();
 
         _packageCard = Section("Pacotes PKG",
             "Selecione um ou mais PKGs, incluindo o jogo base e seus updates.",
-            _fileName, _choosePackage, _previewPicker, _chips, _infoRows);
+            _fileName, _choosePackage, Field("Arquivo remoto (HTTPS, uma URL por linha)", _remoteUrl), _addRemote,
+            _previewPicker, _chips, _infoRows);
 
         // ---------- Cartão de configuração (passcode removido da UI) ----------
         _destinationName = UiTheme.Text("Nenhuma pasta escolhida", 14, UiTheme.TextSecondary);
@@ -175,10 +196,16 @@ public sealed class MainView : UserControl
         _extract.Click += async (_, _) => await ExtractAsync();
 
         _resumeExisting = new CheckBox { IsVisible = false };
+        _repairConflicts = new CheckBox { IsVisible = false };
+        _resumeExisting.IsCheckedChanged += (_, _) =>
+        {
+            _repairConflicts.IsVisible = _resumeExisting.IsVisible && _resumeExisting.IsChecked == true;
+            if (!_repairConflicts.IsVisible) _repairConflicts.IsChecked = false;
+        };
         _settingsCard = Section("Configuração",
             "Defina onde salvar os arquivos extraídos.",
             Field("Pasta de destino", _destinationName), _chooseDestination,
-            _resumeExisting, _extract);
+            _resumeExisting, _repairConflicts, _extract);
 
         // ---------- Monitor de extração ----------
         _stateTitle = UiTheme.Text("Pronto para extrair", 18, UiTheme.TextPrimary, FontWeight.SemiBold);
@@ -398,6 +425,7 @@ public sealed class MainView : UserControl
         ApplyContentLayout(isAndroid ? 400 : 900);
         SetProgressIdle();
         Log("[INFO]  OrbisExtract iniciado.");
+        ReportUnfinishedCheckpoints();
         AttachedToVisualTree += (_, _) =>
         {
             if (_startupUpdateChecked) return;
@@ -618,6 +646,7 @@ public sealed class MainView : UserControl
         foreach (var (label, original) in _localizedLabels) label.Text = AppLanguage.Message(original);
         foreach (var (button, original) in _localizedButtons) button.Content = AppLanguage.Text(original);
         _resumeExisting.Content = AppLanguage.Text("Retomar e verificar arquivos existentes");
+        _repairConflicts.Content = AppLanguage.Text("Reparar arquivos divergentes (substitui arquivos incompletos ou corrompidos)");
         if (_pauseGate is not null) _pause.Content = AppLanguage.Text(_extractionPaused ? "Retomar" : "Pausar");
         foreach (var (button, (mode, label, name, check)) in _languageChoices)
         {
@@ -1180,10 +1209,40 @@ public sealed class MainView : UserControl
         }
 
         if (files.Count == 0) return;
+        SetPackages(files.DistinctBy(file => file.Path).Select(file => (PackageInput)new StoragePackageInput(file)).ToArray());
+    }
 
-        _packages = files.DistinctBy(file => file.Path).ToArray();
+    private void AddRemotePackages()
+    {
+        if (_run is not null || _selecting) return;
+        var lines = (_remoteUrl.Text ?? "").Split(['\n', '\r', ' ', '\t'], StringSplitOptions.RemoveEmptyEntries);
+        if (lines.Length == 0) return;
+        var added = new List<PackageInput>();
+        foreach (var line in lines)
+        {
+            if (RemotePackageInput.TryCreate(line, out var input, out var error)) added.Add(input!);
+            else
+            {
+                ShowBanner(error!, UiTheme.Warning);
+                return;
+            }
+        }
+        // Remote URLs join the current selection, so local and remote PKGs can form one batch.
+        var merged = _packages.Concat(added).DistinctBy(input => input.Key).ToArray();
+        _remoteUrl.Text = "";
+        foreach (var input in added.OfType<RemotePackageInput>())
+            Log($"{AppLanguage.Text("URL remota adicionada")}: {input.RedactedUrl}");
+        SetPackages(merged);
+        _extract.IsEnabled = _packages.Count > 0 && _destination is not null;
+    }
+
+    private void SetPackages(IReadOnlyList<PackageInput> packages)
+    {
+        _packages = packages;
         _resumeExisting.IsChecked = false;
         _resumeExisting.IsVisible = _packages.Count == 1;
+        _repairConflicts.IsVisible = false;
+        _repairConflicts.IsChecked = false;
         var names = _packages.Select(file => file.Name).ToArray();
         _previewRequest?.Cancel();
         if (names.Length == 1) SetLiteral(_fileName, names[0]);
@@ -1220,7 +1279,7 @@ public sealed class MainView : UserControl
         try
         {
             PackagePreview preview;
-            await using (var stream = await package.OpenReadAsync())
+            await using (var stream = await package.OpenReadAsync(token))
                 preview = await new OpenOrbisPkgMetadataReader().ReadPreviewAsync(stream, token);
             token.ThrowIfCancellationRequested();
             var info = preview.Metadata;
@@ -1350,7 +1409,8 @@ public sealed class MainView : UserControl
         _previewPicker.IsEnabled = false;
         var localPath = OperatingSystem.IsAndroid() ? null : selectedFolder.TryGetLocalPath();
         bool resumeExisting = packages.Count == 1 && _resumeExisting.IsChecked == true;
-        _resumeExisting.IsEnabled = false;
+        bool repairConflicts = resumeExisting && _repairConflicts.IsChecked == true;
+        _resumeExisting.IsEnabled = _repairConflicts.IsEnabled = _addRemote.IsEnabled = _remoteUrl.IsEnabled = false;
         _choosePackage.IsEnabled = _chooseDestination.IsEnabled = _extract.IsEnabled = false;
         _run = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
         var pauseGate = _pauseGate = new ExtractionPauseGate();
@@ -1395,7 +1455,15 @@ public sealed class MainView : UserControl
             _percent.Text = $"{fraction:P0}";
             string stage = snapshots.Any(snapshot => snapshot.Verifying) ? "Verificando" : "Extraindo";
             if (!_extractionPaused) SetLocalized(_stateTitle, () => AppLanguage.Text(stage));
-            SetLocalized(_counter, Detail);
+            // Bytes drive the bar; files and transport details are shown separately.
+            var details = snapshots.Where(snapshot => snapshot.Active && snapshot.Last is not null).Select(snapshot => snapshot.Last!).ToArray();
+            if (packages.Count == 1 && details.Length == 1) SetLocalized(_counter, () => DescribeFiles(details[0]));
+            else SetLocalized(_counter, Detail);
+            if (details.Length > 0)
+            {
+                _status.IsVisible = true;
+                SetLiteral(_status, DescribeTransfer(details));
+            }
             var second = (long)elapsed.TotalSeconds;
             if (lastNotificationSecond == second) return;
             lastNotificationSecond = second;
@@ -1409,6 +1477,8 @@ public sealed class MainView : UserControl
             long estimatedWorkerBytes = 48 * 1024 * 1024;
             int WorkerLimit() => GetWorkerLimit(limitedIo, estimatedWorkerBytes);
             var (readable, unreadable) = await ReadBatchPackagesAsync(packages, pauseGate, WorkerLimit(), token);
+            foreach (var remote in packages.OfType<RemotePackageInput>())
+                Log($"{AppLanguage.Text("Origem remota")}: {remote.RedactedUrl}");
             token.ThrowIfCancellationRequested();
             bool standaloneUpdate = packages.Count == 1 && readable is [{ Metadata.Kind: PackageKind.Update }];
             if (standaloneUpdate && !await ConfirmStandaloneUpdateAsync())
@@ -1443,11 +1513,13 @@ public sealed class MainView : UserControl
             Log($"CPU: {hardware.Processors}; {AppLanguage.Text("RAM para o lote")}: {FormatSize((ulong)hardware.Bytes)}; " +
                 $"{AppLanguage.Text("estimativa por extração")}: {FormatSize((ulong)estimatedWorkerBytes)}.");
             bool directOutput = packages.Count == 1;
-            // Spend the CPU budget inside one local package, or across groups, not both.
-            int fileWorkers = plan.Groups.Count == 1 && !limitedIo && !hardware.Pressure
-                ? Math.Clamp(Math.Min(hardware.Processors / 2, (int)Math.Min(4,
-                    Math.Max(0, hardware.Bytes - estimatedWorkerBytes) / (16 * 1024 * 1024))), 1, 4)
+            // Spend the worker budget inside one package, or across groups, not both. Provider
+            // and remote sources also benefit: workers overlap source latency with AES/inflate.
+            int fileWorkers = plan.Groups.Count == 1 && !hardware.Pressure
+                ? Math.Clamp(Math.Min(Math.Max(2, hardware.Processors / 2), (int)Math.Min(DefaultFileWorkers,
+                    Math.Max(0, hardware.Bytes - estimatedWorkerBytes) / (16 * 1024 * 1024))), 1, DefaultFileWorkers)
                 : 1;
+            Log($"{AppLanguage.Text("Trabalhadores por pacote")}: {fileWorkers}.");
             var results = await ParallelExtraction.RunAsync(plan.Groups, WorkerLimit, async (group, stop) =>
             {
                 await pauseGate.WaitAsync(stop);
@@ -1465,7 +1537,8 @@ public sealed class MainView : UserControl
                             ?? CreateDirectDestination(selectedFolder, localPath);
                         Log($"{group.OutputName} · {(member == group.Packages[0] ? AppLanguage.Text("Extraindo PKG") : AppLanguage.Text("Aplicando update"))}: {member.Name}");
                         var result = await ExtractPackageAsync(packages[member.Index], member.Metadata,
-                            destination, extractor, slot, pauseGate, fileWorkers, resumeExisting, stop);
+                            destination, extractor, slot, pauseGate, fileWorkers, resumeExisting, repairConflicts,
+                            useCheckpoint: directOutput, stop);
                         files += result.FilesExtracted;
                         bytes += result.BytesExtracted;
                         if (result.PerformanceSummary is not null) Log($"{member.Name} · {result.PerformanceSummary}");
@@ -1489,12 +1562,21 @@ public sealed class MainView : UserControl
             historyFiles = results.Sum(result => result.Extraction?.FilesExtracted ?? 0);
             historyBytes = results.Sum(result => result.Extraction?.BytesExtracted ?? 0);
             foreach (var failure in results.Where(result => result.Error is not null and not OperationCanceledException))
-                Log($"{failure.Item.OutputName}: {AppLanguage.Message(failure.Error!.Message)}");
+            {
+                var classified = ExtractionErrors.Classify(failure.Error!);
+                Log($"{failure.Item.OutputName}: {AppLanguage.Message(classified.Message)}");
+                Log($"{AppLanguage.Text("Sugestão")}: {AppLanguage.Text(classified.Action)}");
+            }
 
             token.ThrowIfCancellationRequested();
             int failures = issues.Length + results.Count(result => result.Error is not null);
             if (results.All(result => result.Extraction is null))
-                throw new PkgExtractionException(results.First(result => result.Error is not null).Error!.Message);
+            {
+                var first = results.First(result => result.Error is not null).Error!;
+                if (first is ExtractionConflictException or InsufficientStorageException or OrbisExtract.Core.Remote.RemoteSourceException)
+                    throw first;
+                throw new PkgExtractionException(first.Message);
+            }
 
             historyResult = failures == 0 ? "Concluído" : "Concluído com falhas";
             _progress.IsIndeterminate = false;
@@ -1529,12 +1611,21 @@ public sealed class MainView : UserControl
         }
         catch (Exception ex)
         {
+            var failure = ExtractionErrors.Classify(ex);
+            historyResult = failure.Kind == ExtractionFailureKind.Conflicts ? "Concluído com conflitos" : "Falha na extração";
             _progress.IsIndeterminate = false;
-            SetLocalized(_stateTitle, () => AppLanguage.Text("Falha na extração"));
-            SetLocalized(_counter, () => AppLanguage.Text("Veja o log detalhado para mais informações."));
-            SetBanner(() => $"{AppLanguage.Text("Falha na extração:")} {AppLanguage.Message(ex.Message)}", UiTheme.Error);
-            Log($"Falha na extração: {ex.Message}");
-            AppNotificationHelper.ShowError(AppLanguage.Message(ex.Message));
+            SetLocalized(_stateTitle, () => AppLanguage.Text(historyResult));
+            SetLocalized(_counter, () => AppLanguage.Text(failure.Kind == ExtractionFailureKind.Recoverable
+                ? "Erro recuperável: o progresso foi salvo e pode ser retomado."
+                : "Veja o log detalhado para mais informações."));
+            SetBanner(() => $"{AppLanguage.Text(failure.Kind == ExtractionFailureKind.Conflicts ? "Arquivos divergentes:" : "Falha na extração:")} {AppLanguage.Message(failure.Message)} {AppLanguage.Text(failure.Action)}",
+                failure.Kind == ExtractionFailureKind.Conflicts ? UiTheme.Warning : UiTheme.Error);
+            Log($"Falha na extração: {failure.Message}");
+            if (ex is ExtractionConflictException conflicts)
+                foreach (var conflict in conflicts.Result.Conflicts.Take(50))
+                    Log($"{AppLanguage.Text("Conflito")}: {conflict.RelativePath} ({conflict.State}: {conflict.Detail})");
+            Log($"{AppLanguage.Text("Sugestão")}: {AppLanguage.Text(failure.Action)}");
+            AppNotificationHelper.ShowError($"{AppLanguage.Message(failure.Message)} {AppLanguage.Text(failure.Action)}");
         }
         finally
         {
@@ -1558,13 +1649,14 @@ public sealed class MainView : UserControl
             }
             _recordingHistory = false;
             _choosePackage.IsEnabled = _chooseDestination.IsEnabled = _extract.IsEnabled = true;
-            _resumeExisting.IsEnabled = true;
+            _resumeExisting.IsEnabled = _repairConflicts.IsEnabled = _addRemote.IsEnabled = _remoteUrl.IsEnabled = true;
+            _status.IsVisible = false;
             _previewPicker.IsEnabled = true;
         }
     }
 
     private static async Task<(BatchPackage[] Readable, BatchIssue[] Unreadable)> ReadBatchPackagesAsync(
-        IReadOnlyList<IStorageFile> packages, ExtractionPauseGate gate, int workers, CancellationToken token)
+        IReadOnlyList<PackageInput> packages, ExtractionPauseGate gate, int workers, CancellationToken token)
     {
         var inputs = new BatchPackage?[packages.Count];
         var errors = new BatchIssue?[packages.Count];
@@ -1575,7 +1667,7 @@ public sealed class MainView : UserControl
             await gate.WaitAsync(ct);
             try
             {
-                await using var source = await file.OpenReadAsync();
+                await using var source = await file.OpenReadAsync(ct);
                 var metadata = await new OpenOrbisPkgMetadataReader().ReadAsync(source, ct);
                 inputs[index] = new BatchPackage(index, file.Name, metadata);
             }
@@ -1588,25 +1680,49 @@ public sealed class MainView : UserControl
     }
 
     private async Task<ExtractionResult> ExtractPackageAsync(
-        IStorageFile package, PackageMetadata expected, IExtractionDestination destination, IPkgExtractor extractor,
+        PackageInput package, PackageMetadata expected, IExtractionDestination destination, IPkgExtractor extractor,
         IProgress<ExtractionProgress> progress, ExtractionPauseGate gate, int fileWorkers,
-        bool resumeExisting, CancellationToken token)
+        bool resumeExisting, bool repairConflicts, bool useCheckpoint, CancellationToken token)
     {
-        await using var original = await package.OpenReadAsync();
+        await using var original = await package.OpenReadAsync(token);
         async Task<ExtractionResult> ExtractStreamAsync(Stream input)
         {
             var current = await new OpenOrbisPkgMetadataReader().ReadAsync(input, token);
             if (current != expected)
                 throw new PkgExtractionException($"Os metadados mudaram antes da extração: {package.Name}");
-            return await extractor.ExtractAsync(new ExtractionRequest(input, string.Empty,
+            var request = new ExtractionRequest(input, string.Empty,
                 Destination: destination, PauseGate: gate, MaxFileWorkers: fileWorkers,
-                ResumeExistingFiles: resumeExisting), progress, token);
+                ResumeExistingFiles: resumeExisting)
+            {
+                RepairConflicts = repairConflicts,
+                // Checkpoints apply to direct single-package output; batch groups use a
+                // private staging folder that is discarded on failure.
+                Journal = useCheckpoint ? CheckpointStore : null,
+                SourceIdentity = package.Identity(original),
+                SourceStatistics = input as OrbisExtract.Core.IO.ISourceStatisticsProvider,
+            };
+            var result = await extractor.ExtractAsync(request, progress, token);
+            if (result.SourceStatistics is { } stats)
+                Log($"{package.Name} · {AppLanguage.Text("Origem")}: {FormatSize((ulong)stats.BytesDownloaded)} " +
+                    $"{AppLanguage.Text("lidos em")} {stats.Requests:N0} {AppLanguage.Text("requisições")}; cache {stats.CacheHitRate:P0}; " +
+                    $"{AppLanguage.Text("tentativas")} {stats.Retries:N0}; {AppLanguage.Text("latência média")} {stats.AverageLatency.TotalMilliseconds:F0} ms; " +
+                    $"{AppLanguage.Text("pico de buffer")} {FormatSize((ulong)stats.PeakBufferedBytes)}.");
+            if (result.FilesSkipped > 0)
+                Log($"{package.Name} · {result.FilesSkipped:N0} {AppLanguage.Text("arquivos já verificados foram mantidos")}.");
+            return result;
         }
+
+        // Remote inputs already arrive as a bounded windowed stream.
+        if (original is WindowedReadStream) return await ExtractStreamAsync(original);
 
         if (original.CanSeek)
         {
             if (!OperatingSystem.IsAndroid()) return await ExtractStreamAsync(original);
-            await using var buffered = new BufferedStream(original, 256 * 1024);
+            // Provider documents are high-latency: aligned 4 MiB blocks with LRU caching and
+            // read-ahead replace the old 256 KiB BufferedStream, which re-read data on every
+            // backwards seek. Memory is bounded by the shared budget, not the package size.
+            using var buffered = new WindowedReadStream(original, token,
+                new WindowedReadStreamOptions { Budget = PackageInput.SharedBudget });
             return await ExtractStreamAsync(buffered);
         }
 
@@ -1628,6 +1744,55 @@ public sealed class MainView : UserControl
         finally { ArrayPool<byte>.Shared.Return(buffer); }
         staged.Position = 0;
         return await ExtractStreamAsync(staged);
+    }
+
+    private static string DescribeFiles(ExtractionProgress progress)
+    {
+        var text = $"{progress.FilesCompleted:N0} {AppLanguage.Text("de")} {progress.FilesTotal ?? 0:N0} {AppLanguage.Text("arquivos")} · " +
+            $"{FormatSize((ulong)Math.Max(0, progress.BytesCompleted))} / {FormatSize((ulong)Math.Max(0, progress.BytesTotal ?? 0))}";
+        if (progress.FilesSkipped > 0) text += $" · {progress.FilesSkipped:N0} {AppLanguage.Text("verificados")}";
+        if (progress.ConflictCount > 0) text += $" · {progress.ConflictCount:N0} {AppLanguage.Text("conflitos")}";
+        return text;
+    }
+
+    private static string DescribeTransfer(IReadOnlyList<ExtractionProgress> active)
+    {
+        double output = active.Sum(p => p.ExtractionThroughput);
+        double network = active.Sum(p => p.NetworkThroughput);
+        var parts = new List<string> { $"{FormatSize((ulong)output)}/s" };
+        var etas = active.Select(p => p.EstimatedRemaining).Where(eta => eta is not null).Select(eta => eta!.Value).ToArray();
+        if (etas.Length > 0)
+        {
+            var eta = etas.Max();
+            parts.Add($"{AppLanguage.Text("restante")} {(int)eta.TotalHours:00}:{eta.Minutes:00}:{eta.Seconds:00}");
+        }
+        if (active.Any(p => p.NetworkBytes > 0))
+        {
+            parts.Add($"{AppLanguage.Text("origem")} {FormatSize((ulong)network)}/s · {FormatSize((ulong)active.Sum(p => p.NetworkBytes))}");
+            parts.Add($"cache {active.Average(p => p.CacheHitRate):P0}");
+            parts.Add($"{active.Sum(p => p.OutstandingRequests):N0} {AppLanguage.Text("requisições ativas")}");
+            long retries = active.Sum(p => p.Retries);
+            if (retries > 0) parts.Add($"{retries:N0} {AppLanguage.Text("tentativas")}");
+        }
+        parts.Add($"{active.Sum(p => p.ActiveWorkers):N0} {AppLanguage.Text("trabalhadores")}");
+        return string.Join(" · ", parts);
+    }
+
+    private void ReportUnfinishedCheckpoints()
+    {
+        try
+        {
+            var unfinished = CheckpointStore.ListUnfinished();
+            if (unfinished.Count == 0) return;
+            foreach (var (header, state) in unfinished.Take(5))
+                Log($"{AppLanguage.Text("Extração interrompida encontrada")}: {header.Source.DisplayName} " +
+                    $"({state?.State ?? "Running"}, {state?.Statistics.FilesExtracted ?? 0:N0} {AppLanguage.Text("arquivos")}).");
+            ShowBanner("Há extrações interrompidas. Selecione o mesmo PKG e a mesma pasta e marque \"Retomar\" para continuar.", UiTheme.Warning);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log($"Aviso ao ler checkpoints: {ex.Message}");
+        }
     }
 
     private IExtractionDestination CreateDirectDestination(IStorageFolder folder, string? localPath) =>
@@ -1682,7 +1847,7 @@ public sealed class MainView : UserControl
         return (processors, Math.Max(0, memory.TotalAvailableMemoryBytes / 3), pressure);
     }
 
-    private sealed record ProgressSnapshot(bool Active, bool Completed, double Fraction, bool Verifying = false);
+    private sealed record ProgressSnapshot(bool Active, bool Completed, double Fraction, bool Verifying = false, ExtractionProgress? Last = null);
 
     private sealed class PackageProgress : IProgress<ExtractionProgress>
     {
@@ -1697,10 +1862,9 @@ public sealed class MainView : UserControl
             var fraction = value.BytesTotal is > 0 ? (double)value.BytesCompleted / value.BytesTotal.Value
                 : value.FilesTotal is > 0 ? (double)value.FilesCompleted / value.FilesTotal.Value : Snapshot.Fraction;
             fraction = Math.Clamp(fraction, 0, 1);
-            bool verifying = value.State == "Verificando";
-            var previous = Snapshot;
-            if (previous.Fraction != fraction || previous.Verifying != verifying)
-                Volatile.Write(ref _snapshot, new(true, false, fraction, verifying));
+            bool verifying = value.Phase == ExtractionPhase.Verifying || value.State == "Verificando";
+            // The engine already throttles reports; keep the latest for the UI timer.
+            Volatile.Write(ref _snapshot, new(true, false, fraction, verifying, value));
         }
     }
 
@@ -1792,136 +1956,4 @@ public sealed class MainView : UserControl
         }
     }
 #endif
-
-    private sealed class StorageFolderExtractionDestination : IResumableExtractionDestination
-    {
-        private readonly IStorageFolder _root;
-        private readonly Action<string> _log;
-        private readonly bool _privateWorkspace;
-        private readonly bool _overwrite;
-        private readonly Dictionary<Stream, IStorageFile> _files = new();
-        private readonly Dictionary<string, IStorageFolder> _folders = new(StringComparer.Ordinal);
-
-        public StorageFolderExtractionDestination(IStorageFolder root, Action<string> log,
-            bool privateWorkspace = false, bool overwrite = false)
-        {
-            _root = root ?? throw new ArgumentNullException(nameof(root));
-            _log = log ?? (_ => { });
-            _privateWorkspace = privateWorkspace;
-            _overwrite = overwrite;
-        }
-
-        public async Task<Stream?> OpenExistingFileAsync(string relativePath, CancellationToken cancellationToken = default)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var segments = SafeExtractionPath.GetSegments(relativePath);
-            var folder = _root;
-            var prefix = "";
-            foreach (var segment in segments[..^1])
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                prefix = prefix.Length == 0 ? segment : prefix + "/" + segment;
-                if (_folders.TryGetValue(prefix, out var cached))
-                {
-                    folder = cached;
-                    continue;
-                }
-                var child = await folder.GetFolderAsync(segment);
-                if (child is null) return null;
-                if (!string.Equals(child.Name, segment, StringComparison.Ordinal))
-                {
-                    child.Dispose();
-                    throw new PkgExtractionException($"O provedor alterou o nome da pasta '{segment}'.");
-                }
-                _folders[prefix] = folder = child;
-            }
-            cancellationToken.ThrowIfCancellationRequested();
-            using var file = await folder.GetFileAsync(segments[^1]);
-            if (file is null) return null;
-            if (!string.Equals(file.Name, segments[^1], StringComparison.Ordinal))
-                throw new PkgExtractionException($"O provedor alterou o nome de '{relativePath}'.");
-            return await file.OpenReadAsync();
-        }
-
-        public async Task<Stream> CreateTemporaryFileAsync(string relativePath, CancellationToken cancellationToken = default)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            var segments = SafeExtractionPath.GetSegments(relativePath);
-            var folder = _root;
-
-            var folderPath = "";
-            foreach (var segment in segments[..^1])
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                folderPath = folderPath.Length == 0 ? segment : folderPath + "/" + segment;
-                if (_folders.TryGetValue(folderPath, out var cached))
-                {
-                    folder = cached;
-                    continue;
-                }
-                var child = await folder.GetFolderAsync(segment);
-
-                if (child is null)
-                {
-                    _log($"Criando diretório de saída: {segment}");
-                    if (!_privateWorkspace && await folder.GetFileAsync(segment) is not null)
-                        throw new PkgExtractionException($"Um arquivo ocupa o caminho da pasta '{segment}'.");
-                    child = await folder.CreateFolderAsync(segment);
-                    if (child is not null && !string.Equals(child.Name, segment, StringComparison.Ordinal))
-                    {
-                        try { await child.DeleteAsync(); } catch { }
-                        throw new PkgExtractionException($"O provedor alterou o nome da pasta '{segment}'.");
-                    }
-                }
-
-                folder = child ?? throw new PkgExtractionException($"O provedor de armazenamento não conseguiu abrir nem criar o diretório '{segment}'.");
-                _folders[folderPath] = folder;
-            }
-
-            // Grava diretamente no arquivo final do SAF: evita copiar cada arquivo extraído
-            // novamente do temporário para o destino, o que era muito lento em PKGs grandes.
-            var name = segments[^1];
-            if (!_privateWorkspace && (await folder.GetFileAsync(name) is not null || await folder.GetFolderAsync(name) is not null))
-                throw new PkgExtractionException($"O arquivo já existe: {relativePath}");
-            cancellationToken.ThrowIfCancellationRequested();
-            var existing = _overwrite ? await folder.GetFileAsync(name) : null;
-            var file = existing ?? await folder.CreateFileAsync(name);
-            if (file is null)
-                throw new PkgExtractionException($"O provedor de armazenamento não criou o arquivo de destino para '{relativePath}'.");
-            try
-            {
-                if (!string.Equals(file.Name, name, StringComparison.Ordinal))
-                    throw new PkgExtractionException($"O provedor alterou o nome de '{relativePath}'.");
-                cancellationToken.ThrowIfCancellationRequested();
-                var stream = await file.OpenWriteAsync();
-                _files.Add(stream, file);
-                return stream;
-            }
-            catch
-            {
-                try { await file.DeleteAsync(); } catch { }
-                throw;
-            }
-        }
-
-        public async Task CommitAsync(Stream temporaryFile, string relativePath, CancellationToken cancellationToken = default)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (!_files.ContainsKey(temporaryFile))
-                throw new PkgExtractionException("Arquivo temporário de destino inválido.");
-            await temporaryFile.DisposeAsync();
-            _files.Remove(temporaryFile);
-            // O arquivo já é o destino final; não faça uma segunda cópia de seus bytes.
-        }
-
-        public async Task DeleteTemporaryFileAsync(Stream temporaryFile, CancellationToken cancellationToken = default)
-        {
-            if (_files.Remove(temporaryFile, out var file))
-            {
-                try { await temporaryFile.DisposeAsync(); } catch { }
-                await file.DeleteAsync();
-            }
-        }
-    }
-
 }

@@ -28,6 +28,17 @@ public static class AndroidNotificationHelper
     private static volatile bool _paused;
     public static event Action? CancellationRequested;
     internal static void RequestCancellation() => CancellationRequested?.Invoke();
+
+    /// <summary>The system time limit for foreground services was reached.</summary>
+    internal static void RequestTimeLimitStop()
+    {
+        CancellationRequested?.Invoke();
+        var context = _context;
+        if (context is null) return;
+        _lastState = "Extração interrompida";
+        _lastCurrentFile = AppLanguage.Text("O Android atingiu o limite de tempo em segundo plano. O progresso foi salvo; abra o app e retome.");
+        NotificationManagerCompat.From(context)?.Notify(ResultNotificationId, BuildNotification(context, false));
+    }
     private static Context? _context;
     private static bool _active;
     private static int _smallIcon;
